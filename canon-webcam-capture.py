@@ -17,6 +17,14 @@ from canon_webcam_controls import CameraControls, ControlServer, remote_request,
 from canon_webcam_jpeg import take_jpegs
 
 
+STATE_EVENT_ALL = 0x00000300
+STATE_EVENT_SHUTDOWN = 0x00000301
+STATE_EVENT_WILL_SOON_SHUTDOWN = 0x00000303
+COMMAND_EXTEND_SHUTDOWN_TIMER = 0x00000001
+KEEP_AWAKE_SECONDS = 12 * 60 * 60
+StateEventHandler = c.CFUNCTYPE(c.c_uint32, c.c_uint32, c.c_uint32, c.c_void_p)
+
+
 class PropertyDesc(c.Structure):
     _fields_ = [('form', c.c_int32), ('access', c.c_int32),
                 ('count', c.c_int32), ('values', c.c_int32 * 128)]
@@ -45,12 +53,29 @@ def write_all(data):
         remaining = remaining[os.write(sys.stdout.fileno(), remaining):]
 
 
+def keep_awake_deadline():
+    state_file = os.environ.get('CANON_WEBCAM_KEEP_AWAKE_FILE')
+    if not state_file:
+        return 0
+    path = Path(state_file)
+    try:
+        return float(path.read_text())
+    except FileNotFoundError:
+        deadline = time.monotonic() + KEEP_AWAKE_SECONDS
+        path.write_text(str(deadline))
+        return deadline
+
+
 class SDK:
     def __init__(self, path):
         self.api = c.CDLL(str(path))
         self.camera, self.cameras = c.c_void_p(), c.c_void_p()
         self.initialized = self.opened = False
         self.restore = {}
+        self.disconnected = False
+        self.shutdown_warning = False
+        self.keep_awake_until = 0
+        self.state_event_handler = StateEventHandler(self.on_state_event)
         u, p = c.c_uint32, c.c_void_p
         signatures = {
             'EdsInitializeSDK': [], 'EdsTerminateSDK': [], 'EdsGetEvent': [],
@@ -61,6 +86,7 @@ class SDK:
             'EdsSetPropertyData': [p, u, c.c_int32, u, p],
             'EdsGetPropertyDesc': [p, u, c.POINTER(PropertyDesc)],
             'EdsSendCommand': [p, u, c.c_int32],
+            'EdsSetCameraStateEventHandler': [p, u, StateEventHandler, p],
             'EdsCreateMemoryStream': [c.c_uint64, c.POINTER(p)],
             'EdsCreateEvfImageRef': [p, c.POINTER(p)], 'EdsDownloadEvfImage': [p, p],
             'EdsGetLength': [p, c.POINTER(c.c_uint64)], 'EdsGetPointer': [p, c.POINTER(p)],
@@ -106,6 +132,9 @@ class SDK:
         self.opened = True
         if not live_view:
             return
+        code = self.api.EdsSetCameraStateEventHandler(self.camera, STATE_EVENT_ALL, self.state_event_handler, None)
+        if code:
+            log(f'Cannot monitor camera shutdown events: Canon SDK error 0x{code:08x}')
         self.restore[0x500] = self.get(0x500)
         mode = self.get(0x501)
         # Movie mode reports 2 on the 7D II and rejects writes to this property.
@@ -122,10 +151,29 @@ class SDK:
             log('Requested live-view size unavailable; using standard Canon SDK output')
             self.set(0x500, 2)
 
+    def on_state_event(self, event, _data, _context):
+        if event == STATE_EVENT_SHUTDOWN:
+            self.disconnected = True
+        elif event == STATE_EVENT_WILL_SOON_SHUTDOWN:
+            self.shutdown_warning = True
+        return 0
+
+    def pump_events(self):
+        self.check(self.api.EdsGetEvent(), 'Camera events')
+        if self.disconnected:
+            raise RuntimeError('Camera disconnected from the Canon SDK session')
+        if self.shutdown_warning:
+            self.shutdown_warning = False
+            if time.monotonic() < self.keep_awake_until:
+                # Issue SDK commands on the capture thread after returning from the callback.
+                code = self.api.EdsSendCommand(self.camera, COMMAND_EXTEND_SHUTDOWN_TIMER, 0)
+                if code:
+                    log(f'Cannot extend camera auto power off timer: Canon SDK error 0x{code:08x}')
+
     def frame(self):
         stream, evf = c.c_void_p(), c.c_void_p()
         try:
-            self.check(self.api.EdsGetEvent(), 'Camera events')
+            self.pump_events()
             self.check(self.api.EdsCreateMemoryStream(0, c.byref(stream)), 'Create frame stream')
             self.check(self.api.EdsCreateEvfImageRef(stream, c.byref(evf)), 'Create frame')
             code = self.api.EdsDownloadEvfImage(self.camera, evf)
@@ -166,6 +214,10 @@ def sdk_worker():
     server = None
     try:
         sdk.open()
+        try:
+            sdk.keep_awake_until = keep_awake_deadline()
+        except (OSError, ValueError) as error:
+            log(f'Cannot load the camera keep-awake deadline: {error}')
         active_file = os.environ.get('CANON_WEBCAM_SDK_ACTIVE_FILE')
         if active_file:
             Path(active_file).touch()
@@ -231,7 +283,7 @@ def gphoto_command():
     return ['gphoto2', '--stdout', '--capture-movie']
 
 
-def forward(command, label, seconds, timeout=12, *, sdk_idle=None):
+def forward(command, label, seconds, timeout=12, *, sdk_idle=None, sdk_frames=None):
     """Forward complete JPEGs only, bounding startup and stalled-camera waits."""
     child = subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=0)
     buffer = bytearray()
@@ -264,6 +316,8 @@ def forward(command, label, seconds, timeout=12, *, sdk_idle=None):
                 if first is None:
                     first = time.monotonic()
                     log(f'Capturing with {label}')
+                    if sdk_frames is not None:
+                        sdk_frames.touch()
                 write_all(frame)
                 last = time.monotonic()
     finally:
@@ -285,10 +339,12 @@ def capture(seconds=0, selected=None):
     if selected != 'gphoto2':
         active_file = os.environ.get('CANON_WEBCAM_SDK_ACTIVE_FILE')
         idle_file = os.environ.get('CANON_WEBCAM_SDK_IDLE_FILE')
+        frames_file = os.environ.get('CANON_WEBCAM_SDK_FRAMES_FILE')
         sdk_idle = Path(idle_file) if idle_file else None
+        sdk_frames = Path(frames_file) if frames_file else None
         try:
             if forward([sys.executable, str(Path(__file__).resolve()), '--sdk-worker'], 'Canon SDK', seconds,
-                       sdk_idle=sdk_idle):
+                       sdk_idle=sdk_idle, sdk_frames=sdk_frames):
                 return 0
         except (OSError, ValueError) as error:
             log(str(error))
@@ -299,6 +355,9 @@ def capture(seconds=0, selected=None):
             log('Canon SDK capture failed; explicit backend selection disables fallback')
             return 1
         if sdk_idle is not None and sdk_idle.exists():
+            return 1
+        if sdk_frames is not None and sdk_frames.exists():
+            log('Canon SDK stream interrupted; recovery will retry the SDK to preserve camera controls')
             return 1
         log('Canon SDK unavailable or stopped; falling back to gphoto2')
     return 0 if forward(gphoto_command(), 'gphoto2', seconds) else 1

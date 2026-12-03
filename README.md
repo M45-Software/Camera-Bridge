@@ -114,13 +114,19 @@ The tray menu and tooltip show whether the camera is connected, whether live vie
 is on, and whether video is being sent to an app. A green activity dot blinks only
 while camera images are arriving.
 
-**Make webcam available at login** and **Show tray icon at login** are on the
-main window and enabled by default. Each can be turned off independently.
+The main window has two independent login options, both enabled by default.
+**Make webcam available at login** starts the virtual webcam service for video
+apps. **Start tray controls at login** opens the tray app for status and controls.
+To use the webcam without a tray icon, turn off just the tray option. Changes
+apply the next time you sign in.
 
-**Settings** contains automatic use, the rest delay, and problem notifications.
+**Settings** contains automatic use, the rest delay, **Keep camera awake**, and
+problem notifications.
 **Advanced** contains picture settings and connection details. All changes save
-automatically. **Close window** leaves the tray and webcam running. **Quit…**
-asks before stopping the webcam and leaving camera live view.
+automatically. Closing the main window leaves the tray and webcam running when
+the system tray is available. To exit, right-click the Camera Bridge tray icon
+and choose **Quit and stop webcam…**. Confirm to stop the webcam and turn off
+camera live view.
 
 The tray also offers **Keep camera on**, **Keep camera off**, and **Use automatic
 camera control**. These temporary overrides preserve the virtual device and reset
@@ -148,6 +154,11 @@ warning notifications. The virtual webcam stays available. **Reconnecting…**
 indicates a connected camera whose live-view frames have stopped; live status
 returns when camera frames resume.
 
+**Keep camera awake** is on by default. During Canon SDK capture, Camera Bridge
+responds to the camera's auto power-off warning for up to 12 hours per use.
+A reconnect uses the same 12-hour window. After a working SDK stream disconnects,
+Automatic mode retries the SDK so camera controls can return with the video.
+
 The video feed also explains when it is waiting, starting, or unable to connect.
 Large symbols remain recognizable in mirrored previews.
 
@@ -162,6 +173,7 @@ Large symbols remain recognizable in mirrored previews.
 | Webcam missing in a video app | Turn on Camera Bridge, then close and reopen the video app. Reboot once if the virtual driver was just installed. |
 | Camera not connected | Check power, the USB data cable, and the camera's USB/Wi-Fi settings. |
 | Camera not responding | Try video/movie mode. Turn the camera off, unplug USB, then turn it on and reconnect. |
+| Camera powers off during video | On the EOS 7D Mark II, set **Setup 2 → Auto power off → Disable**. [Canon's instructions](https://th.canon/en/support/8202232900) |
 | App is open but the camera does not start | Some apps hide camera use from detection. Turn off **Use the camera automatically** in Settings to keep video on. |
 | JPEG passthrough gives no picture | Turn off experimental JPEG passthrough in Advanced, apply the saved change, then reopen your video app. Raw video is the default. |
 

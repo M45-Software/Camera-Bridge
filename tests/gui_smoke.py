@@ -5,10 +5,11 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from unittest.mock import patch
 
 from PyQt5.QtCore import QTimer
 from PyQt5.QtGui import QIcon
-from PyQt5.QtWidgets import QApplication, QMessageBox, QPushButton
+from PyQt5.QtWidgets import QApplication, QMessageBox, QPushButton, QSystemTrayIcon
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as directory:
@@ -64,7 +65,12 @@ esac
     assert window.boot.isChecked() and window.login.isChecked()
     assert window.preferences_tabs.count() == 1 and window.tabs.count() == 2
     assert window.preferences.isAncestorOf(window.fields['AUTO_TIMEOUT'])
+    assert window.preferences.isAncestorOf(window.keep_camera_awake)
+    assert window.keep_camera_awake.isChecked()
     assert window.advanced.isAncestorOf(window.fields['WIDTH'])
+    main_buttons = window.findChildren(QPushButton, options=gui.Qt.FindDirectChildrenOnly)
+    assert {'Settings…', 'Camera controls…'} <= {button.text() for button in main_buttons}
+    assert {'Close window', 'Quit…'}.isdisjoint(button.text() for button in main_buttons)
     assert not any('Save changes' in b.text() or 'restart' in b.text().lower() for b in window.findChildren(QPushButton))
     assert window.native.isChecked() and not window.fields['WIDTH'].isEnabled()
     assert window.auto_fps.isChecked() and not window.fields['CAMERA_FPS'].isEnabled()
@@ -75,6 +81,8 @@ esac
     before=len(calls())
     window.login.setChecked(False)
     assert not gui.startup_enabled(gui.AUTOSTART)
+    assert gui.startup_enabled(gui.WEBCAM_AUTOSTART)
+    assert 'stop' not in calls()[before:]
     window.legacy_login_enabled=True
     window.boot.setChecked(False)
     until(lambda:not window.busy)
@@ -90,6 +98,10 @@ esac
     until(lambda:'AUTO_TIMEOUT=0' in gui.CONFIG.read_text())
     window.auto_pause.setChecked(True)
     until(lambda:'AUTO_TIMEOUT=65' in gui.CONFIG.read_text())
+    window.keep_camera_awake.setChecked(False)
+    until(lambda:'KEEP_CAMERA_AWAKE=0' in gui.CONFIG.read_text())
+    window.keep_camera_awake.setChecked(True)
+    until(lambda:'KEEP_CAMERA_AWAKE=1' in gui.CONFIG.read_text())
     assert window.backend.currentData() == 0
     window.backend.setCurrentIndex(window.backend.findData(2))
     until(lambda:'CAPTURE_BACKEND=2\n' in gui.CONFIG.read_text())
@@ -231,8 +243,13 @@ print(json.dumps(data))
     assert panel.isVisible() and panel.fields['iso'].isEnabled()
     panel.hide()
     # Closing hides; Cancel and Close window in the quit dialog never stop video.
-    window.open(); before=len(calls()); window.close_button.click()
+    window.open()
+    before=len(calls())
+    with patch.object(QSystemTrayIcon, 'isSystemTrayAvailable', return_value=True):
+        window.close()
     assert not window.isVisible() and 'stop' not in calls()[before:]
+    quit_action = next(action for action in window.tray.contextMenu().actions()
+                       if action.text() == 'Quit and stop webcam…')
     def select_quit_button(label):
         def click():
             dialog=app.activeModalWidget()
@@ -240,17 +257,17 @@ print(json.dumps(data))
             next(b for b in dialog.buttons() if b.text()==label).click()
         return click
     QTimer.singleShot(0,select_quit_button('Cancel'))
-    window.quit_and_stop()
+    quit_action.trigger()
     assert not window.quitting and 'stop' not in calls()[before:]
     window.open()
     QTimer.singleShot(0,select_quit_button('Close window'))
-    window.quit_and_stop()
+    quit_action.trigger()
     assert not window.isVisible() and 'stop' not in calls()[before:]
     quit_calls=[]
     original_quit=app.quit
     app.quit=lambda:quit_calls.append((not window.busy,calls()[-1]))
     QTimer.singleShot(0,select_quit_button('Quit and stop webcam'))
-    window.quit_and_stop()
+    quit_action.trigger()
     assert window.status.text()=='Closing…'
     until(lambda:bool(quit_calls))
     assert quit_calls==[(True,'stop')]

@@ -119,6 +119,10 @@ def record(event):
 
 signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 sdk = Path(os.environ['CANON_WEBCAM_SDK_ACTIVE_FILE'])
+keep_awake = Path(os.environ['CANON_WEBCAM_KEEP_AWAKE_FILE'])
+keep_awake.touch()
+(Path(os.environ['CANON_TEST_ROOT']) / 'keep-awake-path').write_text(str(keep_awake))
+Path(os.environ['CANON_WEBCAM_SDK_FRAMES_FILE']).touch()
 record('opened')
 sdk.touch()
 try:
@@ -158,6 +162,7 @@ finally:
                 until(lambda: state().startswith('Standby:'))
                 with open_app():
                     until(lambda: state() == 'Capturing Canon live view')
+                keep_awake = Path((root / 'keep-awake-path').read_text())
                 first_close = time.monotonic()
                 until(lambda: state().startswith('Standby:'))
                 output = root / 'frames'
@@ -166,6 +171,7 @@ finally:
                 time.sleep(0.6)
                 self.assertEqual(output.stat().st_size, size, 'SDK grace must pause the outgoing video')
                 self.assertNotIn('closed', active.read_text())
+                self.assertTrue(keep_awake.exists())
 
                 with open_app():
                     until(lambda: state() == 'Capturing Canon live view')
@@ -174,6 +180,7 @@ finally:
                     self.assertNotIn('closed', active.read_text(), 'Reopening must cancel the old deadline')
                     second_close = time.monotonic()
                 until(lambda: 'closed' in active.read_text())
+                until(lambda: not keep_awake.exists())
                 _, closed_at = active.read_text().splitlines()[-1].split()
                 self.assertGreaterEqual(float(closed_at) - second_close, rest)
                 self.assertIn('Canon SDK live-view rest delay elapsed', logfile.read_text())
@@ -182,6 +189,7 @@ finally:
                 process.terminate()
                 process.wait(timeout=12)
                 os.close(master)
+            self.assertFalse(keep_awake.parent.exists())
 
 
 if __name__ == '__main__':

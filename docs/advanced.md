@@ -7,11 +7,12 @@ Most users can keep the defaults. These controls are under **Settings → Advanc
 ## Capture backend
 
 The Video tab offers **Automatic (Canon SDK preferred)**, **Canon SDK**, and
-**gphoto2**. Automatic uses the bundled Canon runtime and falls back to gphoto2 if
-the runtime cannot load, the camera is unsupported, capture crashes, or no frames
-arrive for 12 seconds. An explicit backend choice disables fallback and reports
-capture errors through the usual camera status and logs. Changes save
-automatically; apply them to reconnect a running webcam.
+**gphoto2**. Automatic starts with the bundled Canon runtime. It can fall back
+to gphoto2 if the SDK fails before delivering its first frame. Once the SDK has
+delivered video, Automatic retries it for the rest of the webcam service session
+so live camera controls can recover with the picture. An explicit backend choice
+uses the selected backend. Changes save automatically and can be applied to
+current video.
 
 The runtime is bundled in the Linux amd64 package. Other source-install platforms
 can use gphoto2. No Canon account, subscription, headers, or compiler is needed
@@ -97,6 +98,13 @@ and the no-image timeout. With automatic use enabled, video output pauses when
 the last detected app closes the webcam. The Canon SDK keeps live view on for the
 configured rest delay. Reopening an app during the delay resumes the same camera
 session.
+
+**Keep camera awake** is on by default. During Canon SDK capture, Camera Bridge
+asks the camera to extend its auto power-off timer when the camera warns that it
+is about to sleep. The 12-hour window starts with live view, continues through a
+reconnect, and resets after the camera is allowed to rest. When the 12 hours
+expire, video continues and the camera resumes managing its own auto power-off
+timer.
 
 **Manage Canon live view automatically** can be disabled if you need to operate
 live view on the camera yourself. An unconfirmed state is labeled **Live view not

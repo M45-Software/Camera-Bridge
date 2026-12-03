@@ -242,6 +242,7 @@ echo "idle=$CAMERA_IDLE recovery=$CAMERA_RECOVERY_WAIT"
         self.assertEqual(result.returncode, 0, result.stderr)
         service = (self.home / '.config/systemd/user/canon-webcam.service').read_text()
         self.assertIn('CANON_WEBCAM_AUTO_TIMEOUT=60', service)
+        self.assertIn('CANON_WEBCAM_KEEP_CAMERA_AWAKE=1', service)
 
     def test_start_resumes_without_restarting_service(self):
         result = self.run_script('''ensure_runtime_installed_current() { :; }
@@ -255,12 +256,14 @@ systemctl_user() { echo "$*"; }''', 'start')
         self.assertEqual(result.returncode, 7)
 
     def test_service_defaults_and_restart_policy(self):
+        self.config('KEEP_CAMERA_AWAKE=0\n')
         result = self.run_script('require_not_root() { :; }; systemctl_user() { :; }',
                                  'setup-user', '--width', '640', '--timeout', '900')
         self.assertEqual(result.returncode, 0, result.stderr)
         service = (self.home / '.config/systemd/user/canon-webcam.service').read_text()
         self.assertIn('Restart=on-failure', service)
         self.assertIn('CANON_WEBCAM_AUTO_TIMEOUT=900', service)
+        self.assertIn('CANON_WEBCAM_KEEP_CAMERA_AWAKE=0', service)
         self.assertIn('CANON_WEBCAM_WIDTH=640', service)
         self.assertNotIn('stream --', service)  # GUI config must override install defaults.
 

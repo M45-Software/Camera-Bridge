@@ -9,6 +9,7 @@ if [[ "$(readlink -f "${BASH_SOURCE[0]}")" == /usr/bin/camera-bridge ]]; then
 fi
 GUI_PATH="/usr/share/canon-webcam/canon-webcam-gui.py"
 AUTO_TIMEOUT="${CANON_WEBCAM_AUTO_TIMEOUT:-60}"
+KEEP_CAMERA_AWAKE="${CANON_WEBCAM_KEEP_CAMERA_AWAKE:-1}"
 CAMERA_IDLE="${CANON_WEBCAM_START_IDLE:-0}"
 ON_DEMAND="${CANON_WEBCAM_ON_DEMAND:-1}"
 NATIVE_RESOLUTION="${CANON_WEBCAM_NATIVE_RESOLUTION:-1}"
@@ -246,6 +247,7 @@ parse_args() {
   (( PASSTHROUGH == 0 || NATIVE_RESOLUTION == 1 )) || die "MJPEG passthrough requires native resolution"
   [[ "$AUTO_FPS" =~ ^[01]$ && "$ON_DEMAND" =~ ^[01]$ && "$NATIVE_RESOLUTION" =~ ^[01]$ && "$LIVE_VIEW_SIZE" =~ ^[0-3]$ ]] || die "invalid automatic camera options"
   [[ "$AUTO_TIMEOUT" =~ ^(0|[1-9][0-9]{0,7})$ ]] || die "--timeout must be 0 or a positive number of seconds (maximum 99999999)"
+  [[ "$KEEP_CAMERA_AWAKE" =~ ^[01]$ ]] || die "KEEP_CAMERA_AWAKE must be 0 or 1"
   [[ "$VIDEO_NR" =~ ^[0-9]+$ ]] || die "--video-nr must be a number"
   [[ "$WIDTH" =~ ^[0-9]+$ ]] || die "--width must be a number"
   [[ "$HEIGHT" =~ ^[0-9]+$ ]] || die "--height must be a number"
@@ -622,6 +624,7 @@ Environment=CANON_WEBCAM_HEIGHT=${HEIGHT}
 Environment=CANON_WEBCAM_FPS=${FPS}
 Environment=CANON_WEBCAM_LOOPBACK_BUFFERS=${LOOPBACK_BUFFERS}
 Environment=CANON_WEBCAM_AUTO_TIMEOUT=${AUTO_TIMEOUT}
+Environment=CANON_WEBCAM_KEEP_CAMERA_AWAKE=${KEEP_CAMERA_AWAKE}
 Environment=CANON_WEBCAM_ON_DEMAND=${ON_DEMAND}
 Environment=CANON_WEBCAM_AUTO_FPS=${AUTO_FPS}
 Environment=CANON_WEBCAM_PASSTHROUGH=${PASSTHROUGH}
@@ -1173,7 +1176,7 @@ stop_camera_stream_processes() {
   fi
 
   if [[ -n "${CAMERA_FIFO_DIR:-}" ]]; then
-    rm -f "$CAMERA_FIFO_DIR/"{lost-connection,waiting}.mjpeg
+    rm -f "$CAMERA_FIFO_DIR/"{lost-connection.mjpeg,waiting.mjpeg,sdk-frames,keep-awake-until}
     rmdir "$CAMERA_FIFO_DIR" >/dev/null 2>&1 || true
     CAMERA_FIFO_DIR=""
   fi
@@ -1218,6 +1221,7 @@ request_live_view_rest() {
     [[ -f "${CANON_WEBCAM_SDK_IDLE_FILE:-}" && -f "${CANON_WEBCAM_SDK_ACTIVE_FILE:-}" ]]; then
     log "Canon SDK live-view rest delay elapsed"
     interrupt_camera_stream
+    rm -f "$CAMERA_FIFO_DIR/keep-awake-until"
   fi
 }
 
@@ -1268,10 +1272,8 @@ standby_encoding() {
       write_stream_state "Standby: $card. Virtual webcam ready."
     fi
     wants=1
-    if (( ON_DEMAND == 1 )); then
-      wants=0
-      if [[ -r "${CANON_WEBCAM_DEMAND_FILE:-}" ]]; then read -r wants <"$CANON_WEBCAM_DEMAND_FILE" || true; fi
-    fi
+    if (( ON_DEMAND == 1 )); then wants=0; fi
+    if [[ -r "${CANON_WEBCAM_DEMAND_FILE:-}" ]]; then read -r wants <"$CANON_WEBCAM_DEMAND_FILE" || true; fi
     if [[ "$wants" == 1 ]]; then
       current="$(timeout --kill-after=1 3 gphoto2 --auto-detect | awk 'NR > 2 && NF { print; exit }')" || current=""
       if [[ -z "$current" ]]; then
@@ -1283,6 +1285,9 @@ standby_encoding() {
           /usr/bin/python3 -c 'import sys,time; from pathlib import Path; Path(sys.argv[1]).write_text(str(time.monotonic()))' "$CANON_WEBCAM_ACTIVITY_FILE"
         fi
       fi
+    elif [[ -n "$CAMERA_FIFO_DIR" && -f "$CAMERA_FIFO_DIR/keep-awake-until" ]]; then
+      # Rest starts a fresh keep-awake window on next use; recovery while wanted does not.
+      rm -f "$CAMERA_FIFO_DIR/keep-awake-until"
     fi
     if (( CAMERA_IDLE == 1 )); then wait_for_camera_retry; fi
   done
@@ -1299,10 +1304,13 @@ run_camera_stream_once() {
   if (( CAMERA_SEGMENT_SECONDS > 0 )); then
     capture=(gphoto2 --stdout "--capture-movie=${CAMERA_SEGMENT_SECONDS}s")
   fi
-  local capture_helper lost_card="" idle_card=""
+  local capture_helper lost_card="" idle_card="" keep_awake_file=""
   capture_helper="$(dirname "$(runtime_helper_path)")/canon-webcam-capture.py"
   if [[ -f "$capture_helper" ]]; then
-    capture=(/usr/bin/python3 "$capture_helper" --seconds "$CAMERA_SEGMENT_SECONDS")
+    if (( KEEP_CAMERA_AWAKE == 1 )); then keep_awake_file="$CAMERA_FIFO_DIR/keep-awake-until"; fi
+    capture=(env CANON_WEBCAM_SDK_FRAMES_FILE="$CAMERA_FIFO_DIR/sdk-frames"
+      CANON_WEBCAM_KEEP_AWAKE_FILE="$keep_awake_file"
+      /usr/bin/python3 "$capture_helper" --seconds "$CAMERA_SEGMENT_SECONDS")
     lost_card="$CAMERA_FIFO_DIR/lost-connection.mjpeg"
     if [[ ! -s "$lost_card" ]] && ! run_test_source_feeder_ffmpeg "Lost connection" "$lost_card"; then
       rm -f "$lost_card"
@@ -1752,7 +1760,7 @@ main() {
   if [[ -f "$config" && "$command" =~ ^(install|stream|setup-user|test-source)$ ]]; then
     while IFS='=' read -r key value; do
       case "$key" in
-        WIDTH|HEIGHT|FPS|CAMERA_FPS|AUTO_TIMEOUT|SET_VIEWFINDER|ON_DEMAND|NATIVE_RESOLUTION|LIVE_VIEW_SIZE|AUTO_FPS|PASSTHROUGH|CAPTURE_BACKEND)
+        WIDTH|HEIGHT|FPS|CAMERA_FPS|AUTO_TIMEOUT|KEEP_CAMERA_AWAKE|SET_VIEWFINDER|ON_DEMAND|NATIVE_RESOLUTION|LIVE_VIEW_SIZE|AUTO_FPS|PASSTHROUGH|CAPTURE_BACKEND)
           [[ "$value" =~ ^(0|[1-9][0-9]{0,7})$ ]] || die "invalid setting: $key"
           printf -v "$key" '%s' "$value"
           ;;

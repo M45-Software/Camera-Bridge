@@ -37,6 +37,29 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(capture.capture(1, 'auto'), 0)
             self.assertEqual(forward.call_args.args[1], 'gphoto2')
 
+    def test_auto_retries_sdk_after_working_stream_disconnects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            frames = Path(directory) / 'sdk-frames'
+            first_stream = [sys.executable, '-c', f'import os; os.write(1, {JPEG!r})']
+            offline = [sys.executable, '-c', 'raise SystemExit(1)']
+            workers = iter((offline, first_stream, offline))
+            real_forward = capture.forward
+            def forward_worker(_command, label, seconds, **kwargs):
+                if label == 'gphoto2':
+                    return True
+                return real_forward(next(workers), label, seconds, **kwargs)
+
+            with patch.dict(os.environ, {'CANON_WEBCAM_SDK_FRAMES_FILE': str(frames)}), \
+                 patch.object(capture, 'forward', side_effect=forward_worker), \
+                 patch.object(capture, 'gphoto_command') as gphoto, \
+                 patch.object(capture, 'write_all') as write:
+                self.assertEqual(capture.capture(selected='auto'), 0)
+                self.assertFalse(frames.exists())
+                self.assertEqual(capture.capture(selected='auto'), 1)
+                self.assertEqual(capture.capture(selected='auto'), 1)
+                write.assert_called_once_with(JPEG)
+                gphoto.assert_called_once()
+
     def test_explicit_gphoto_does_not_try_sdk(self):
         with patch.object(capture, 'forward', return_value=True) as forward, patch.object(capture, 'gphoto_command', return_value=['fake-gphoto']):
             self.assertEqual(capture.capture(1, 'gphoto2'), 0)
@@ -68,6 +91,49 @@ class CaptureTests(unittest.TestCase):
         sdk.close()
         self.assertEqual(sdk.api.method_calls[0][0], 'EdsSetPropertyData')
         self.assertEqual(sdk.api.method_calls[1][0], 'EdsCloseSession')
+
+    def test_sdk_extends_shutdown_timer_and_exits_on_disconnect(self):
+        with patch.object(capture.c, 'CDLL'):
+            sdk = capture.SDK('fake')
+        sdk.api.EdsSendCommand.return_value = 0
+        sdk.keep_awake_until = 100
+
+        def warn():
+            self.assertEqual(sdk.state_event_handler(capture.STATE_EVENT_WILL_SOON_SHUTDOWN, 10, None), 0)
+            sdk.api.EdsSendCommand.assert_not_called()
+            return 0
+
+        sdk.api.EdsGetEvent.side_effect = warn
+        with patch.object(capture.time, 'monotonic', return_value=99):
+            sdk.pump_events()
+        sdk.api.EdsSendCommand.assert_called_once_with(
+            sdk.camera, capture.COMMAND_EXTEND_SHUTDOWN_TIMER, 0)
+        sdk.api.EdsGetEvent.side_effect = None
+        sdk.api.EdsGetEvent.return_value = 0
+        sdk.pump_events()
+        sdk.state_event_handler(capture.STATE_EVENT_WILL_SOON_SHUTDOWN, 10, None)
+        with patch.object(capture.time, 'monotonic', return_value=100):
+            sdk.pump_events()
+        sdk.keep_awake_until = 0
+        sdk.state_event_handler(capture.STATE_EVENT_WILL_SOON_SHUTDOWN, 10, None)
+        sdk.pump_events()
+        sdk.state_event_handler(capture.STATE_EVENT_SHUTDOWN, 0, None)
+        with self.assertRaisesRegex(RuntimeError, 'Camera disconnected'):
+            sdk.pump_events()
+        self.assertEqual(sdk.api.EdsSendCommand.call_count, 1)
+
+    def test_keep_awake_deadline_survives_reconnect_until_rest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / 'keep-awake-until'
+            with patch.dict(os.environ, {'CANON_WEBCAM_KEEP_AWAKE_FILE': str(state)}), \
+                 patch.object(capture.time, 'monotonic', side_effect=[100, 200]):
+                first_deadline = 100 + 12 * 60 * 60
+                self.assertEqual(capture.keep_awake_deadline(), first_deadline)
+                self.assertEqual(capture.keep_awake_deadline(), first_deadline)
+                state.unlink()
+                self.assertEqual(capture.keep_awake_deadline(), 200 + 12 * 60 * 60)
+            with patch.dict(os.environ, {'CANON_WEBCAM_KEEP_AWAKE_FILE': ''}):
+                self.assertEqual(capture.keep_awake_deadline(), 0)
 
     def test_no_frame_timeout_reaps_child(self):
         with patch.object(capture, 'log'):

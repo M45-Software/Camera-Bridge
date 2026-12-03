@@ -22,7 +22,9 @@ CONFIG = CONFIG_ROOT / 'canon-webcam/settings.conf'
 AUTOSTART = CONFIG_ROOT / 'autostart/canon-webcam-tray.desktop'
 WEBCAM_AUTOSTART = CONFIG_ROOT / 'autostart/camera-bridge-webcam.desktop'
 COMMAND = os.environ.get('CANON_WEBCAM_COMMAND') or shutil.which('camera-bridge') or shutil.which('canon-webcam') or str(Path(__file__).with_name('canon-webcam.sh'))
-DEFAULTS = dict(WIDTH=1280, HEIGHT=720, FPS=30, CAMERA_FPS=30, AUTO_TIMEOUT=60, SET_VIEWFINDER=1, ON_DEMAND=1, NATIVE_RESOLUTION=1, LIVE_VIEW_SIZE=1, AUTO_FPS=1, PASSTHROUGH=0, CAPTURE_BACKEND=0, NOTIFICATIONS=1)
+DEFAULTS = dict(WIDTH=1280, HEIGHT=720, FPS=30, CAMERA_FPS=30, AUTO_TIMEOUT=60, KEEP_CAMERA_AWAKE=1,
+                SET_VIEWFINDER=1, ON_DEMAND=1, NATIVE_RESOLUTION=1, LIVE_VIEW_SIZE=1, AUTO_FPS=1,
+                PASSTHROUGH=0, CAPTURE_BACKEND=0, NOTIFICATIONS=1)
 
 
 def tray_icon(name):
@@ -194,28 +196,19 @@ class Webcam(QWidget):
         self.retry.clicked.connect(lambda: self.control('retry'))
         self.retry.hide()
         layout.addWidget(self.retry)
-        footer = QHBoxLayout()
         settings = QPushButton('Settings…')
         settings.clicked.connect(self.open_settings)
-        footer.addWidget(settings)
-        self.close_button = QPushButton('Close window')
-        self.close_button.setToolTip('Hide this window. The tray and webcam keep running.')
-        self.close_button.clicked.connect(self.close_window)
-        footer.addWidget(self.close_button)
-        quit_button = QPushButton('Quit…')
-        self.quit_button = quit_button
-        quit_button.setToolTip('Stop the webcam and exit.')
-        quit_button.clicked.connect(self.quit_and_stop)
-        footer.addWidget(quit_button)
-        layout.addLayout(footer)
+        layout.addWidget(settings)
         if PREVIEW:
             preview = QLabel('Temporary preview · your installation is unchanged')
             preview.setWordWrap(True)
             layout.addWidget(preview)
         self.boot = QCheckBox('Make webcam available at login')
-        self.boot.setToolTip('Keep Camera-Bridge ready for video apps after signing in. The camera starts when needed.')
-        self.login = QCheckBox('Show tray icon at login')
-        self.login.setToolTip('Keep camera status and controls near the clock after signing in.')
+        self.boot.setToolTip('Start the virtual webcam service when you sign in. Video apps can use it with the tray closed.')
+        self.login = QCheckBox('Start tray controls at login')
+        self.login.setToolTip('Start the tray app when you sign in for camera status and controls. '
+                              'If the desktop has no system tray, the main window opens. '
+                              'Webcam startup is set separately.')
         self.boot.setChecked(startup_enabled(WEBCAM_AUTOSTART))
         self.login.setChecked(startup_enabled(AUTOSTART))
         self.boot.setEnabled(not PREVIEW)
@@ -239,7 +232,7 @@ class Webcam(QWidget):
         for field in self.fields.values():
             field.valueChanged.connect(self.queue_autosave)
         for box in (self.native, self.auto_fps, self.passthrough, self.on_demand,
-                    self.auto_pause, self.viewfinder, self.notifications):
+                    self.auto_pause, self.keep_camera_awake, self.viewfinder, self.notifications):
             box.toggled.connect(self.queue_autosave)
         self.size.currentIndexChanged.connect(self.queue_autosave)
         self.backend.currentIndexChanged.connect(self.queue_autosave)
@@ -335,7 +328,7 @@ class Webcam(QWidget):
         self.backend = QComboBox()
         for label, value in [('Automatic (Canon SDK preferred)', 0), ('Canon SDK', 1), ('gphoto2', 2)]:
             self.backend.addItem(label, value)
-        self.backend.setToolTip('Automatic falls back to gphoto2 if Canon SDK capture fails. Explicit choices use only the selected backend.')
+        self.backend.setToolTip('Automatic starts with the Canon SDK. It can fall back to gphoto2 until the SDK delivers video.')
         video.addRow('Capture backend', self.backend)
         self.native = checkbox(video, 'Use camera native resolution',
                                'Keep the original live-view size. Turn off to resize the picture.', True)
@@ -385,6 +378,8 @@ class Webcam(QWidget):
         delay = number(automation, 'AUTO_TIMEOUT', 'Rest after', 1, 99999999)
         delay.setSuffix(' seconds')
         self.auto_pause.toggled.connect(delay.setEnabled)
+        self.keep_camera_awake = checkbox(automation, 'Keep camera awake',
+                                         'Ask the camera to stay awake for up to 12 hours per use. Requires Canon SDK capture.', True)
         self.viewfinder = checkbox(video, 'Manage Canon live view automatically',
                                    'Enter live view for capture and leave it when idle. Turn off to manage it on the camera yourself.', True)
         self.notifications = checkbox(automation, 'Camera problem notifications',
@@ -461,13 +456,10 @@ class Webcam(QWidget):
         self.hide()
 
     def closeEvent(self, event):
+        event.ignore()
         if QSystemTrayIcon.isSystemTrayAvailable():
-            self.preferences.hide()
-            self.advanced.hide()
-            self.hide()
-            event.ignore()
+            self.close_window()
         else:
-            event.ignore()
             self.quit_and_stop()
 
     def shutdown(self):
@@ -560,12 +552,10 @@ class Webcam(QWidget):
     def operation_feedback(self):
         self.toggle.setEnabled(self.initialized and not self.busy and not self.quitting)
         self.retry.setEnabled(not self.busy and not self.quitting)
-        self.quit_button.setEnabled(not self.quitting)
         for button in self.action_buttons:
             button.setEnabled(not self.busy and not self.quitting)
         if self.quitting:
             headline, explanation = 'Closing…', 'Stopping the webcam and releasing the camera before quitting.'
-            self.quit_button.setText('Closing…')
         elif self.busy:
             messages = {
                 'start': ('Turning on…', 'Making your webcam available to apps.'),
@@ -578,7 +568,6 @@ class Webcam(QWidget):
             }
             headline, explanation = messages.get(self.pending_action, ('Saving…', 'Applying your preferences.'))
         else:
-            self.quit_button.setText('Quit…')
             self.toggle.setText('Turn off' if self.running else 'Turn on')
             return
         self.status.setText(headline)
@@ -689,6 +678,7 @@ class Webcam(QWidget):
             for key, widget in self.fields.items():
                 widget.setValue(values[key] or 60 if key == 'AUTO_TIMEOUT' else values[key])
             self.auto_pause.setChecked(values['AUTO_TIMEOUT'] > 0)
+            self.keep_camera_awake.setChecked(bool(values['KEEP_CAMERA_AWAKE']))
             self.fields['AUTO_TIMEOUT'].setEnabled(self.auto_pause.isChecked())
             self.viewfinder.setChecked(bool(values['SET_VIEWFINDER']))
             self.notifications.setChecked(bool(values['NOTIFICATIONS']))
@@ -804,6 +794,7 @@ class Webcam(QWidget):
         if not self.auto_pause.isChecked():
             values['AUTO_TIMEOUT'] = 0
         values.update(SET_VIEWFINDER=int(self.viewfinder.isChecked()),
+                      KEEP_CAMERA_AWAKE=int(self.keep_camera_awake.isChecked()),
                       NOTIFICATIONS=int(self.notifications.isChecked()),
                       ON_DEMAND=int(self.on_demand.isChecked()), AUTO_FPS=int(self.auto_fps.isChecked()),
                       PASSTHROUGH=int(self.passthrough.isChecked()), NATIVE_RESOLUTION=int(self.native.isChecked()),
@@ -852,7 +843,7 @@ class Webcam(QWidget):
         except OSError as error:
             self.settings_message('Could not save login options: ' + str(error))
             return
-        self.settings_message('Login options saved.')
+        self.settings_message('Login options saved for the next time you sign in.')
         # Disable any legacy per-user enablement when the user turns login off.
         if not self.boot.isChecked() and self.legacy_login_enabled:
             self.run('systemctl', ['--user', 'disable', SERVICE])
